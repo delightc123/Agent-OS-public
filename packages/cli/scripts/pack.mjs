@@ -48,6 +48,7 @@ function pack(output) {
     for (const file of ["bin/agent-os.mjs", "package.json", "workspace-files.json", "README.md"]) {
       stageFile(cliRoot, file, packageDir);
     }
+    stageFile(realpathSync(join(cliRoot, "../..")), "LICENSE", packageDir);
     for (const file of workspaceFiles) {
       stageFile(workspace, file, join(packageDir, "workspace"));
     }

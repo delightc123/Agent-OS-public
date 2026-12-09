@@ -24,4 +24,4 @@ Run `pnpm build` to build the Next.js scaffold. Run `pnpm pack:cli` to create th
 
 ## License
 
-**Repository license:** Pending selection. Bundled third-party materials carry their own license notices.
+Agent OS is available under the [MIT License](LICENSE). Bundled third-party materials carry their own license notices.
