@@ -1,0 +1,570 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# computer-use: Unified AI Agent Desktop Automation & Headless Testing CLI
+#
+# Architecture:
+#   Tier 1: Protocol / CDP (Electron, Chromium, Tauri via agent-browser)
+#   Tier 2: Linux AT-SPI D-Bus (Native Qt / GTK accessibility)
+#   Tier 3: Headless Virtual Display (Xvfb + scrot + ffmpeg + xdotool)
+# ==============================================================================
+
+set -eo pipefail
+
+STATE_DIR="${XDG_RUNTIME_DIR:-$HOME/.cache}/agent-os/computer-use"
+umask 077
+mkdir -p "$STATE_DIR"
+if [[ -L "$STATE_DIR" || ! -O "$STATE_DIR" ]]; then
+    echo "Computer Use state directory must be owned by the current user." >&2
+    exit 1
+fi
+
+DEFAULT_DISPLAY=":99"
+DEFAULT_RES="1920x1080x24"
+
+usage() {
+    cat <<'EOF'
+computer-use: Fast, non-intrusive desktop automation & app testing CLI
+
+Usage:
+  # Python Code Mode (Tier 0/1/3 - 1-Turn Script Execution)
+  computer-use <<'PY'
+  screen.start()
+  launch("kcalc")
+  sleep(1)
+  click(150, 220)
+  type_text("1450*12")
+  press_key("Return")
+  screenshot("/tmp/result.png")
+  PY
+
+  # Virtual Display (Tier 3 - Background / Zero Interruption)
+  computer-use screen start [display] [resolution]  # Start virtual display (default: :99 1920x1080)
+  computer-use screen stop [display]               # Stop virtual display
+  computer-use screen status                        # Show active virtual displays
+
+  # App Lifecycle
+  computer-use launch <command...> [--display :99]  # Launch an app (default in :99)
+  computer-use inspect-app <app_name>              # Discover app .desktop, Exec, and config paths
+  computer-use kill <process_name_or_pid>          # Terminate an app
+
+  # Screen Capture & Recording
+  computer-use screenshot [output.png] [--display :99] # Capture screenshot
+  computer-use record start <output.mp4> [--display :99] # Start background screen recording
+  computer-use record stop                             # Stop screen recording and save
+
+  # Input Simulation (inside virtual display)
+  computer-use click <x> <y> [--display :99]       # Left click
+  computer-use dblclick <x> <y> [--display :99]    # Double click
+  computer-use rclick <x> <y> [--display :99]      # Right click
+  computer-use type "<text>" [--display :99]       # Type text
+  computer-use key <key_combo> [--display :99]     # Press key (Return, Tab, Ctrl+s)
+
+  # Protocol / CDP Layer (Tier 1 - Electron / Tauri / Chromium)
+  computer-use cdp connect <port>                  # Connect to remote debugging port
+  computer-use cdp snapshot [port]                 # Interactive DOM accessibility snapshot
+  computer-use cdp click <ref_or_selector> [port]  # Click element by ref (e.g. @e1)
+  computer-use cdp fill <ref> "<text>" [port]      # Fill input field
+  computer-use cdp screenshot [output.png] [port]  # Take CDP screenshot
+  computer-use cdp record start <output.webm>      # Record via CDP
+  computer-use cdp record stop                     # Stop CDP recording
+  computer-use cdp console [port]                  # Dump browser/renderer console logs
+  computer-use cdp errors [port]                   # Dump page errors
+  computer-use cdp close                           # Disconnect CDP
+
+Examples:
+  # 1. Background app testing
+  computer-use screen start
+  computer-use launch kcalc
+  sleep 1
+  computer-use screenshot /tmp/kcalc.png
+  computer-use screen stop
+
+  # 2. Recording an automated interaction
+  computer-use screen start
+  computer-use record start /tmp/demo.mp4
+  computer-use launch kcalc
+  sleep 1
+  computer-use click 100 200
+  computer-use record stop
+
+  # 3. Electron App testing over CDP
+  slack --remote-debugging-port=9222 &
+  computer-use cdp connect 9222
+  computer-use cdp snapshot
+  computer-use cdp click @e5
+EOF
+    exit 1
+}
+
+get_display_num() {
+    local disp="${1:-$DEFAULT_DISPLAY}"
+    echo "$disp" | tr -d ':'
+}
+
+cmd_screen_start() {
+    local disp="${1:-$DEFAULT_DISPLAY}"
+    local res="${2:-$DEFAULT_RES}"
+    local num
+    num="$(get_display_num "$disp")"
+    local pid_file="$STATE_DIR/xvfb_${num}.pid"
+
+    if [ -f "$pid_file" ] && kill -0 "$(cat "$pid_file")" 2>/dev/null; then
+        echo "Virtual display :$num is already running (PID: $(cat "$pid_file"))."
+        return 0
+    fi
+
+    echo "Starting virtual display :$num ($res)..."
+    Xvfb ":$num" -screen 0 "$res" -nolisten tcp +extension GLX +render -noreset > "$STATE_DIR/xvfb_${num}.log" 2>&1 &
+    local pid=$!
+    echo "$pid" > "$pid_file"
+
+    # Wait for Xvfb to be ready
+    local count=0
+    while ! DISPLAY=":$num" xset q >/dev/null 2>&1; do
+        sleep 0.1
+        count=$((count + 1))
+        if [ "$count" -gt 30 ]; then
+            echo "Error: Virtual display :$num failed to initialize."
+            kill "$pid" 2>/dev/null || true
+            rm -f "$pid_file"
+            return 1
+        fi
+    done
+
+    echo "Virtual display :$num started successfully (PID: $pid)."
+}
+
+cmd_screen_stop() {
+    local disp="${1:-$DEFAULT_DISPLAY}"
+    local num
+    num="$(get_display_num "$disp")"
+    local pid_file="$STATE_DIR/xvfb_${num}.pid"
+
+    if [ -f "$pid_file" ]; then
+        local pid
+        pid="$(cat "$pid_file")"
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            sleep 0.2
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+        rm -f "$pid_file"
+        echo "Virtual display :$num stopped."
+    else
+        echo "No running virtual display :$num found."
+    fi
+}
+
+cmd_screen_status() {
+    echo "=== Active Virtual Displays ==="
+    local found=0
+    for pid_file in "$STATE_DIR"/xvfb_*.pid; do
+        if [ -f "$pid_file" ]; then
+            local num
+            num="$(basename "$pid_file" | sed 's/xvfb_//;s/\.pid//')"
+            local pid
+            pid="$(cat "$pid_file")"
+            if kill -0 "$pid" 2>/dev/null; then
+                echo "Display :$num -> PID $pid (Running)"
+                found=1
+            else
+                rm -f "$pid_file"
+            fi
+        fi
+    done
+    if [ "$found" -eq 0 ]; then
+        echo "No virtual displays currently active."
+    fi
+
+    local rec_pid_file="$STATE_DIR/record.pid"
+    if [ -f "$rec_pid_file" ] && kill -0 "$(cat "$rec_pid_file")" 2>/dev/null; then
+        echo "Screen Recording active (PID: $(cat "$rec_pid_file"), Out: $(cat "$STATE_DIR/record.target"))"
+    fi
+}
+
+cmd_inspect_app() {
+    local app="$1"
+    if [ -z "$app" ]; then
+        echo "Usage: computer-use inspect-app <app_name>"
+        return 1
+    fi
+
+    echo "=== Inspecting App: $app (The Linux Advantage) ==="
+
+    # 1. Binary location
+    local bin_path
+    bin_path="$(command -v "$app" 2>/dev/null || true)"
+    if [ -n "$bin_path" ]; then
+        echo "Binary: $bin_path"
+    else
+        echo "Binary: Not found in standard PATH"
+    fi
+
+    # 2. Desktop file search
+    local dfile=""
+    for dir in /usr/share/applications /usr/local/share/applications "$HOME/.local/share/applications" /var/lib/flatpak/exports/share/applications "$HOME/.local/share/flatpak/exports/share/applications"; do
+        if [ -f "$dir/${app}.desktop" ]; then
+            dfile="$dir/${app}.desktop"
+            break
+        fi
+        local match
+        match="$(find "$dir" -maxdepth 2 -iname "*${app}*.desktop" 2>/dev/null | head -n 1 || true)"
+        if [ -n "$match" ]; then
+            dfile="$match"
+            break
+        fi
+    done
+
+    if [ -n "$dfile" ]; then
+        echo "Desktop Entry: $dfile"
+        echo "  Name:           $(grep -m 1 '^Name=' "$dfile" 2>/dev/null | cut -d= -f2- || true)"
+        echo "  Exec:           $(grep -m 1 '^Exec=' "$dfile" 2>/dev/null | cut -d= -f2- || true)"
+        echo "  StartupWMClass: $(grep -m 1 '^StartupWMClass=' "$dfile" 2>/dev/null | cut -d= -f2- || true)"
+    else
+        echo "Desktop Entry: None found"
+    fi
+
+    # 3. Common config locations
+    echo "Configuration paths:"
+    if [ -d "$HOME/.config/$app" ]; then
+        echo "  Dir:  $HOME/.config/$app"
+    fi
+    local rc_file
+    rc_file="$(find "$HOME/.config" -maxdepth 1 -iname "${app}*" 2>/dev/null | head -n 3 || true)"
+    if [ -n "$rc_file" ]; then
+        echo "$rc_file" | while read -r line; do
+            echo "  File: $line"
+        done
+    fi
+}
+
+cmd_launch() {
+    local disp="$DEFAULT_DISPLAY"
+    local args=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --display)
+                disp="$2"
+                shift 2
+                ;;
+            *)
+                args+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    if [ ${#args[@]} -eq 0 ]; then
+        echo "Error: No command specified to launch."
+        exit 1
+    fi
+
+    # Ensure display is running if using a virtual display
+    if [[ "$disp" == :* ]]; then
+        local num
+        num="$(get_display_num "$disp")"
+        local pid_file="$STATE_DIR/xvfb_${num}.pid"
+        if [ ! -f "$pid_file" ] || ! kill -0 "$(cat "$pid_file")" 2>/dev/null; then
+            cmd_screen_start "$disp"
+        fi
+    fi
+
+    echo "Launching in $disp: ${args[*]}..."
+    DISPLAY="$disp" "${args[@]}" > "$STATE_DIR/app.log" 2>&1 &
+    local app_pid=$!
+    echo "$app_pid" > "$STATE_DIR/last_app.pid"
+    echo "App launched with PID: $app_pid."
+}
+
+cmd_screenshot() {
+    local outfile="${1:-$STATE_DIR/screenshot_$(date +%s).png}"
+    local disp="$DEFAULT_DISPLAY"
+    if [ "$2" = "--display" ] && [ -n "$3" ]; then
+        disp="$3"
+    fi
+
+    mkdir -p "$(dirname "$outfile")"
+    if [ -x "$(command -v scrot)" ]; then
+        DISPLAY="$disp" scrot -z "$outfile"
+    elif [ -x "$(command -v import)" ]; then
+        DISPLAY="$disp" import -window root "$outfile"
+    else
+        echo "Error: Neither scrot nor import (ImageMagick) found."
+        return 1
+    fi
+
+    if [ -f "$outfile" ]; then
+        echo "Screenshot captured: $outfile ($(du -h "$outfile" | cut -f1))"
+    else
+        echo "Error: Failed to capture screenshot."
+        return 1
+    fi
+}
+
+cmd_record_start() {
+    local outfile="${1:-$STATE_DIR/recording_$(date +%s).mp4}"
+    local disp="$DEFAULT_DISPLAY"
+    if [ "$2" = "--display" ] && [ -n "$3" ]; then
+        disp="$3"
+    fi
+
+    local rec_pid_file="$STATE_DIR/record.pid"
+    if [ -f "$rec_pid_file" ] && kill -0 "$(cat "$rec_pid_file")" 2>/dev/null; then
+        echo "A recording is already running (PID: $(cat "$rec_pid_file")). Stop it first."
+        return 1
+    fi
+
+    mkdir -p "$(dirname "$outfile")"
+    local num
+    num="$(get_display_num "$disp")"
+
+    # Make sure display is up
+    cmd_screen_start "$disp" >/dev/null 2>&1 || true
+
+    # Choose best encoder available on this system
+    local encoder_args=(-c:v libopenh264 -pix_fmt yuv420p)
+    if ffmpeg -encoders 2>/dev/null | grep -q "libx264"; then
+        encoder_args=(-c:v libx264 -preset ultrafast -pix_fmt yuv420p)
+    elif [[ "$outfile" == *.webm ]]; then
+        encoder_args=(-c:v libvpx -b:v 1M -pix_fmt yuv420p)
+    elif [[ "$outfile" == *.gif ]]; then
+        encoder_args=(-c:v gif)
+    fi
+
+    echo "Starting screen recording on $disp to $outfile..."
+    ffmpeg -y -f x11grab -draw_mouse 1 -video_size 1920x1080 -i ":${num}.0" \
+        "${encoder_args[@]}" "$outfile" > "$STATE_DIR/record.log" 2>&1 &
+
+    local rec_pid=$!
+    echo "$rec_pid" > "$rec_pid_file"
+    echo "$outfile" > "$STATE_DIR/record.target"
+    echo "Recording started (PID: $rec_pid)."
+}
+
+cmd_record_stop() {
+    local rec_pid_file="$STATE_DIR/record.pid"
+    if [ -f "$rec_pid_file" ]; then
+        local pid
+        pid="$(cat "$rec_pid_file")"
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -INT "$pid" 2>/dev/null || true
+            sleep 1
+            kill "$pid" 2>/dev/null || true
+        fi
+        rm -f "$rec_pid_file"
+        local target="unknown"
+        if [ -f "$STATE_DIR/record.target" ]; then
+            target="$(cat "$STATE_DIR/record.target")"
+            rm -f "$STATE_DIR/record.target"
+        fi
+        echo "Screen recording stopped. Saved to: $target"
+        if [ -f "$target" ]; then
+            echo "File size: $(du -h "$target" | cut -f1)"
+        fi
+    else
+        echo "No active recording found."
+    fi
+}
+
+cmd_click() {
+    local x="$1"
+    local y="$2"
+    local disp="${4:-$DEFAULT_DISPLAY}"
+    DISPLAY="$disp" xdotool mousemove "$x" "$y" click 1
+    echo "Clicked at ($x, $y) on $disp."
+}
+
+cmd_dblclick() {
+    local x="$1"
+    local y="$2"
+    local disp="${4:-$DEFAULT_DISPLAY}"
+    DISPLAY="$disp" xdotool mousemove "$x" "$y" click --repeat 2 1
+    echo "Double-clicked at ($x, $y) on $disp."
+}
+
+cmd_rclick() {
+    local x="$1"
+    local y="$2"
+    local disp="${4:-$DEFAULT_DISPLAY}"
+    DISPLAY="$disp" xdotool mousemove "$x" "$y" click 3
+    echo "Right-clicked at ($x, $y) on $disp."
+}
+
+cmd_type() {
+    local text="$1"
+    local disp="${3:-$DEFAULT_DISPLAY}"
+    DISPLAY="$disp" xdotool type --delay 12 "$text"
+    echo "Typed text on $disp."
+}
+
+cmd_key() {
+    local key="$1"
+    local disp="${3:-$DEFAULT_DISPLAY}"
+    DISPLAY="$disp" xdotool key "$key"
+    echo "Pressed key '$key' on $disp."
+}
+
+# --- CDP SUBCOMMANDS (Tier 1 via agent-browser) ---
+
+AGENT_BROWSER_BIN="${AGENT_BROWSER_BIN:-agent-browser}"
+if [ ! -x "$AGENT_BROWSER_BIN" ]; then
+    AGENT_BROWSER_BIN="$(command -v agent-browser || true)"
+fi
+
+cmd_cdp() {
+    local sub="$1"
+    shift || true
+
+    if [ -z "$AGENT_BROWSER_BIN" ] || [ ! -x "$AGENT_BROWSER_BIN" ]; then
+        echo "Error: agent-browser binary not found. Install via: npm install -g agent-browser"
+        return 1
+    fi
+
+    case "$sub" in
+        connect)
+            local port="${1:-9222}"
+            echo "Connecting to CDP on port $port..."
+            "$AGENT_BROWSER_BIN" connect "$port"
+            ;;
+        snapshot)
+            local port="$1"
+            if [ -n "$port" ]; then
+                "$AGENT_BROWSER_BIN" --cdp "$port" snapshot -i
+            else
+                "$AGENT_BROWSER_BIN" snapshot -i
+            fi
+            ;;
+        click)
+            local ref="$1"
+            local port="$2"
+            if [ -n "$port" ]; then
+                "$AGENT_BROWSER_BIN" --cdp "$port" click "$ref"
+            else
+                "$AGENT_BROWSER_BIN" click "$ref"
+            fi
+            ;;
+        fill)
+            local ref="$1"
+            local text="$2"
+            local port="$3"
+            if [ -n "$port" ]; then
+                "$AGENT_BROWSER_BIN" --cdp "$port" fill "$ref" "$text"
+            else
+                "$AGENT_BROWSER_BIN" fill "$ref" "$text"
+            fi
+            ;;
+        screenshot)
+            local out="${1:-$STATE_DIR/cdp_screenshot_$(date +%s).png}"
+            local port="$2"
+            if [ -n "$port" ]; then
+                "$AGENT_BROWSER_BIN" --cdp "$port" screenshot --annotate "$out"
+            else
+                "$AGENT_BROWSER_BIN" screenshot --annotate "$out"
+            fi
+            echo "CDP Annotated screenshot saved: $out"
+            ;;
+        record)
+            local rec_sub="$1"
+            local target="$2"
+            if [ "$rec_sub" = "start" ]; then
+                "$AGENT_BROWSER_BIN" record start "$target"
+                echo "CDP video recording started: $target"
+            elif [ "$rec_sub" = "stop" ]; then
+                "$AGENT_BROWSER_BIN" record stop
+                echo "CDP video recording stopped."
+            fi
+            ;;
+        console)
+            local port="$1"
+            if [ -n "$port" ]; then
+                "$AGENT_BROWSER_BIN" --cdp "$port" console
+            else
+                "$AGENT_BROWSER_BIN" console
+            fi
+            ;;
+        errors)
+            local port="$1"
+            if [ -n "$port" ]; then
+                "$AGENT_BROWSER_BIN" --cdp "$port" errors
+            else
+                "$AGENT_BROWSER_BIN" errors
+            fi
+            ;;
+        close)
+            "$AGENT_BROWSER_BIN" close --all 2>/dev/null || true
+            echo "CDP session closed."
+            ;;
+        *)
+            # Forward directly to agent-browser
+            "$AGENT_BROWSER_BIN" "$sub" "$@"
+            ;;
+    esac
+}
+
+# Main entry point
+main() {
+    local script_dir
+    script_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+    local engine="$script_dir/computer_use_engine.py"
+
+    # Python Code Mode: Execute stdin if piped/heredoc without subcommands
+    if [ ! -t 0 ] && [ $# -eq 0 ]; then
+        if [ -f "$engine" ]; then
+            exec python3 "$engine" -
+        fi
+    fi
+
+    case "$1" in
+        run|py)
+            shift
+            if [ -n "$1" ] && [ -f "$1" ]; then
+                exec python3 "$engine" "$1"
+            else
+                exec python3 "$engine" -
+            fi
+            ;;
+        screen)
+            shift
+            case "$1" in
+                start) shift; cmd_screen_start "$@" ;;
+                stop) shift; cmd_screen_stop "$@" ;;
+                status) cmd_screen_status ;;
+                *) usage ;;
+            esac
+            ;;
+        launch)
+            shift
+            cmd_launch "$@"
+            ;;
+        inspect-app)
+            shift
+            cmd_inspect_app "$@"
+            ;;
+        screenshot)
+            shift
+            cmd_screenshot "$@"
+            ;;
+        record)
+            shift
+            case "$1" in
+                start) shift; cmd_record_start "$@" ;;
+                stop) cmd_record_stop ;;
+                *) usage ;;
+            esac
+            ;;
+        click) shift; cmd_click "$@" ;;
+        dblclick) shift; cmd_dblclick "$@" ;;
+        rclick) shift; cmd_rclick "$@" ;;
+        type) shift; cmd_type "$@" ;;
+        key) shift; cmd_key "$@" ;;
+        cdp) shift; cmd_cdp "$@" ;;
+        help|--help|-h|"") usage ;;
+        *)
+            echo "Unknown command: $1"
+            usage
+            ;;
+    esac
+}
+
+main "$@"

@@ -1,0 +1,41 @@
+{
+  "name": "computer-use",
+  "version": "1.0.0",
+  "displayName": "Computer Use",
+  "shortDescription": "Direct desktop application automation, testing, screen recording, and visual inspection for Linux and cross-platform environments using CDP, AT-SPI2, and Headless Virtual Displays",
+  "entrypoint": "scripts/computer-use",
+  "bin": "scripts/computer-use",
+  "subcommands": [
+    "screen",
+    "launch",
+    "screenshot",
+    "record",
+    "click",
+    "type",
+    "key",
+    "cdp",
+    "inspect-app"
+  ],
+  "keywords": [
+    "computer-use",
+    "desktop-automation",
+    "headless",
+    "xvfb",
+    "cdp",
+    "agent-browser",
+    "electron",
+    "testing",
+    "screen-recording",
+    "screenshot"
+  ],
+  "dependencies": {
+    "python": ">=3.10",
+    "bins": [
+      "Xvfb",
+      "xdotool",
+      "scrot",
+      "ffmpeg",
+      "agent-browser"
+    ]
+  }
+}

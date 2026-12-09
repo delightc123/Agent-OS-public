@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# bin/browser-use - Unified Agentic Browser Automation Executable
+# Self-Healing, Auto-Detecting, Token-Frugal
+# ==============================================================================
+
+set -e
+
+# Resolve skill root directory
+SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+while [ -h "$SCRIPT_SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SCRIPT_SOURCE")" >/dev/null 2>&1 && pwd)"
+  SCRIPT_SOURCE="$(readlink "$SCRIPT_SOURCE")"
+  [[ $SCRIPT_SOURCE != /* ]] && SCRIPT_SOURCE="$DIR/$SCRIPT_SOURCE"
+done
+SKILL_DIR="$(cd -P "$(dirname "$SCRIPT_SOURCE")/.." >/dev/null 2>&1 && pwd)"
+
+# 1. Run Pre-Flight Doctor (Self-Healing Check, takes <15ms when cached)
+python3 "$SKILL_DIR/doctor.py" --quiet || {
+  echo "[browser-use] Running full self-healing doctor setup..."
+  python3 "$SKILL_DIR/doctor.py"
+}
+
+# 2. Locate Venv Python
+VENV_PYTHON="$HOME/.cache/agent-os/browser-use/venv/bin/python"
+if [ ! -f "$VENV_PYTHON" ]; then
+  VENV_PYTHON="$SKILL_DIR/.venv/bin/python"
+fi
+
+if [ ! -f "$VENV_PYTHON" ]; then
+  echo "Error: Python virtual environment not found. Please run: python3 $SKILL_DIR/doctor.py" >&2
+  exit 1
+fi
+
+# 3. Dispatch to CLI
+exec "$VENV_PYTHON" "$SKILL_DIR/cli.py" "$@"

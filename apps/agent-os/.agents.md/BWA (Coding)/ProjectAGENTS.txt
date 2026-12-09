@@ -1,0 +1,3 @@
+Read and apply "<agent-os-workspace>/.agents.md/BWA (Coding)/AGENTS.md".
+Read "<agent-os-workspace>/.agents.md/BWA (Coding)/.rules/skill-discovery.rules.md" for skill and agent discovery.
+Find subagents in "<agent-os-workspace>/.agents/agents/" and skills and plugins in "<agent-os-workspace>/.skills/".

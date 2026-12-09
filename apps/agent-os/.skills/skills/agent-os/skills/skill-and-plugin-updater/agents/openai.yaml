@@ -1,0 +1,4 @@
+interface:
+  display_name: "Skill Updater"
+  short_description: "Update an existing skill from a remote source"
+  default_prompt: "Use Skill Updater when you need to update an existing skill to a newer version from GitHub, URL, local folder, cloud storage, or Kimi."

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Skill Finder"
+  short_description: "Search for existing skills and agents in the workspace"
+  default_prompt: "Use Skill Finder when you need to find an existing skill or agent, check if a skill already exists before creating a new one, or search for skills by topic or use-case."

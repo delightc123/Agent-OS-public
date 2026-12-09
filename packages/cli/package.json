@@ -1,0 +1,21 @@
+{
+  "name": "@auscera/agent-os",
+  "version": "0.1.0",
+  "description": "Install a shared local workspace for AI agent rules, subagents, skills, plugins, and tools",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "agent-os": "bin/agent-os.mjs"
+  },
+  "files": [
+    "bin/agent-os.mjs",
+    "workspace-files.json",
+    "workspace"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
